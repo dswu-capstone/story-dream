@@ -240,6 +240,7 @@ function DreamyCharacter({
       className={`dreamy-character ${className}`.trim()}
       data-ready={isReady}
       data-load-error={hasError}
+      data-speaking={speaking}
       role="img"
       aria-label={`${emotionLabels[emotion]} 드리미 캐릭터`}
       aria-busy={!isReady && !hasError}
