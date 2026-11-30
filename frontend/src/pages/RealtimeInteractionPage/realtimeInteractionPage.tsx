@@ -60,7 +60,7 @@ type BrowserSpeechRecognition = {
   continuous: boolean;
   interimResults: boolean;
   onresult: ((event: SpeechRecognitionEventLike) => void) | null;
-  onerror: (() => void) | null;
+  onerror: ((event: Event & { error?: string }) => void) | null;
   onend: (() => void) | null;
   start: () => void;
   stop: () => void;
@@ -119,6 +119,18 @@ function normalizeSingleQuestion(value: unknown, fallback: string) {
   ).trim();
 
   return singleSentence ? `${singleSentence}?` : fallback;
+}
+
+function isUnusableSpeechTranscript(value: string) {
+  const normalized = value
+    .replace(/[.!?,，。？！]/gu, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!normalized || !/[\p{L}\p{N}]/u.test(normalized)) return true;
+  if (/^(?:아+|어+|음+|으+|응+|네+|예+|뭐+|저기+)$/u.test(normalized)) {
+    return true;
+  }
+  return /^(?:시청해\s*주셔서\s*)?감사합니다$/u.test(normalized);
 }
 
 const browserAnswerStopWords = new Set([
@@ -505,11 +517,13 @@ function RealtimeInteractionPage() {
   );
   const answerTimerRef = useRef<number | null>(null);
   const audioTimerRef = useRef<number | null>(null);
+  const emotionTimerRef = useRef<number | null>(null);
   const pendingAudioTagRef = useRef<string | null>(null);
   const audioPlaybackStartedRef = useRef(false);
   const interactionStartInFlightRef = useRef(false);
   const questionGenerationInFlightRef = useRef(false);
   const browserQuestionRequestRef = useRef<AbortController | null>(null);
+  const speechRetryRef = useRef(0);
 
   const updatePhase = (next: InteractionPhase) => {
     phaseRef.current = next;
@@ -526,6 +540,24 @@ function RealtimeInteractionPage() {
     if (audioTimerRef.current !== null) window.clearTimeout(audioTimerRef.current);
     answerTimerRef.current = null;
     audioTimerRef.current = null;
+  };
+
+  const showEmotion = (
+    next: DreamyEmotionName,
+    settleTo?: DreamyEmotionName,
+    settleAfterMs = 650,
+  ) => {
+    if (emotionTimerRef.current !== null) {
+      window.clearTimeout(emotionTimerRef.current);
+      emotionTimerRef.current = null;
+    }
+    setEmotion(next);
+    if (settleTo) {
+      emotionTimerRef.current = window.setTimeout(() => {
+        setEmotion(settleTo);
+        emotionTimerRef.current = null;
+      }, settleAfterMs);
+    }
   };
 
   const prepareSession = useCallback(async () => {
@@ -633,6 +665,9 @@ function RealtimeInteractionPage() {
     return () => {
       window.clearTimeout(prepareTimer);
       clearTimers();
+      if (emotionTimerRef.current !== null) {
+        window.clearTimeout(emotionTimerRef.current);
+      }
       recognitionRef.current?.stop();
       browserQuestionRequestRef.current?.abort();
       clientRef.current?.close();
@@ -660,7 +695,7 @@ function RealtimeInteractionPage() {
     if (audioTimerRef.current !== null) window.clearTimeout(audioTimerRef.current);
     audioTimerRef.current = null;
 
-    if (tag === "speak-question" || tag === "speak-replay") {
+    if (tag === "speak-question" || tag === "speak-replay" || tag === "speak-retry") {
       beginListening();
     } else if (tag === "speak-feedback") {
       updatePhase("complete");
@@ -706,6 +741,7 @@ function RealtimeInteractionPage() {
     recognitionRef.current?.stop();
     clientRef.current?.setMicrophoneEnabled(false);
     transcriptRef.current = cleaned;
+    speechRetryRef.current = 0;
     setTypedAnswer("");
     updatePhase("thinking");
     setEmotion("thinking");
@@ -724,7 +760,8 @@ function RealtimeInteractionPage() {
           storyContextRef.current,
           "[행동] 위에 제공된 동화 내용만 근거로 아이의 답이 문맥상 맞는지 판단하라. 표현이 달라도 뜻이 맞으면 정답이다.",
           "동의어, 조사 생략, 짧은 답변도 핵심 사실이 맞으면 정답이다. 본문과 모순되거나 질문에 답하지 않는 말, 모르겠다는 답은 정답으로 추측하지 않는다.",
-          "feedback은 짧은 두 문장 이내다. 정답이면 맞힌 사실을 확인하고, 오답이면 탓하지 않고 본문에 나온 사실을 알려 준다. 마지막에는 함께 이야기를 이어 읽자고 권한다.",
+          "feedback은 짧은 두 문장 이내다. 정답이면 아이 답의 핵심 단어를 자연스럽게 한 번 받아 주고, 오답이면 탓하지 않고 본문에 나온 사실을 알려 준다. 마지막에는 함께 이야기를 이어 읽자고 권한다.",
+          "매번 같은 칭찬 문구를 반복하지 말고, 질문과 아이 답에 맞춰 짧고 자연스럽게 반응한다.",
           "feedback의 격려 문장은 ~ 또는 !로 부드럽게 마무리한다. 예: 함께 다음 이야기도 읽어 보자~ 기호는 문장마다 하나만 사용한다.",
           "답변이 불명확하면 틀렸다고 단정하는 말 대신 본문의 사실을 안내한다. 능력이나 성격을 평가하지 않으며 추가 질문을 하지 않는다. feedback에는 이름을 부르는 호칭을 넣지 않는다.",
           "[예외] 아직 읽지 않은 뒤의 사건은 언급하거나 추측하지 말고, 제공되지 않은 인물·사건을 만들지 마라.",
@@ -743,12 +780,15 @@ function RealtimeInteractionPage() {
       storySnapshot?.storyTitle || storedReadingSession?.storyTitle || "",
     );
     const feedback = browserGrade.correct
-      ? "맞았어! 지금까지 읽은 내용을 잘 기억했네. 함께 다음 이야기도 읽어 보자!"
+      ? `맞아, ${cleaned}! 이야기 속 내용을 잘 떠올렸어. 함께 다음 이야기도 읽어 보자!`
       : browserGrade.referenceSentence
-        ? `괜찮아, 아쉽지만 정답과는 조금 달라. 정답은 이렇게 나와 있었어: ${browserGrade.referenceSentence} 다시 떠올려 보면서 다음 이야기도 함께 읽어 보자!`
-        : "괜찮아, 아직 헷갈릴 수 있어. 정답은 지금까지 읽은 이야기 속에 있어. 함께 다시 떠올려 보자!";
+        ? `괜찮아, 다시 떠올려 보자. ${browserGrade.referenceSentence} 이제 다음 이야기도 함께 읽어 보자!`
+        : "괜찮아, 잘 못 들었거나 헷갈렸을 수 있어. 이야기 내용을 다시 떠올리며 함께 읽어 보자!";
     window.setTimeout(() => {
-      setEmotion("happy");
+      showEmotion(
+        browserGrade.correct ? "surprise" : "thinking",
+        "happy",
+      );
       setBubbleText(feedback);
       updatePhase("feedback");
       setStatusText("드리미가 대답하고 있어요.");
@@ -783,13 +823,22 @@ function RealtimeInteractionPage() {
     recognition.continuous = false;
     recognition.interimResults = false;
     recognition.onresult = (event) => {
-      submitAnswer(event.results[0]?.[0]?.transcript || "");
+      const transcript = event.results[0]?.[0]?.transcript || "";
+      if (isUnusableSpeechTranscript(transcript)) {
+        retryListening();
+        return;
+      }
+      submitAnswer(transcript);
     };
-    recognition.onerror = () => {
-      setStatusText("음성을 듣지 못했어요. 아래 칸에 답을 적어 주세요.");
+    recognition.onerror = (event) => {
+      if (event.error === "not-allowed" || event.error === "audio-capture") {
+        setStatusText("마이크를 사용할 수 없어요. 아래 칸에 답을 적어 주세요.");
+        return;
+      }
+      retryListening();
     };
     recognition.onend = () => {
-      recognitionRef.current = null;
+      if (recognitionRef.current === recognition) recognitionRef.current = null;
     };
     recognitionRef.current = recognition;
     beginListening();
@@ -797,6 +846,35 @@ function RealtimeInteractionPage() {
       recognition.start();
     } catch {
       setStatusText("아래 칸에 답을 적어 주세요.");
+    }
+  };
+
+  const retryListening = () => {
+    clearTimers();
+    recognitionRef.current?.stop();
+    recognitionRef.current = null;
+    clientRef.current?.setMicrophoneEnabled(false);
+    if (speechRetryRef.current >= 1) {
+      showEmotion("thinking", "happy");
+      setStatusText("잘 듣지 못했어요. 아래 칸에 답을 적어 주세요.");
+      updatePhase("listening");
+      setIsSpeaking(false);
+      setBubbleText(activeQuestionRef.current);
+      return;
+    }
+
+    speechRetryRef.current += 1;
+    const retryLine = "조금 잘 못 들었어. 한 번만 천천히 다시 말해 줄래?";
+    showEmotion("surprise", "happy");
+    setBubbleText(retryLine);
+    updatePhase("asking");
+    setStatusText("주변 소리 때문에 답을 다시 듣고 있어요.");
+    if (modeRef.current === "realtime" && clientRef.current?.isConnected) {
+      setIsSpeaking(true);
+      expectAudioFinish("speak-retry");
+      clientRef.current.requestSpeak(retryLine, "speak-retry");
+    } else {
+      speakWithBrowser(retryLine, startBrowserRecognition);
     }
   };
 
@@ -906,11 +984,23 @@ function RealtimeInteractionPage() {
       return;
     }
     if (message.type === "input_audio_buffer.speech_started") {
-      if (phaseRef.current === "listening") setStatusText("잘 듣고 있어요...");
+      if (phaseRef.current === "listening") {
+        showEmotion("surprise", "happy", 450);
+        setStatusText("잘 듣고 있어요...");
+      }
       return;
     }
     if (message.type === "conversation.item.input_audio_transcription.completed") {
-      submitAnswer(typeof message.transcript === "string" ? message.transcript : "");
+      const transcript = typeof message.transcript === "string" ? message.transcript : "";
+      if (isUnusableSpeechTranscript(transcript)) {
+        retryListening();
+      } else {
+        submitAnswer(transcript);
+      }
+      return;
+    }
+    if (message.type === "conversation.item.input_audio_transcription.failed") {
+      retryListening();
     }
   };
 
@@ -944,7 +1034,7 @@ function RealtimeInteractionPage() {
           : `${callChild(configRef.current.childName)}, 대답해 줘서 고마워! 함께 이야기를 이어 읽어 보자.`;
       const nextEmotion = data?.emotion === "놀람" ? "surprise" : "happy";
 
-      setEmotion(nextEmotion);
+      showEmotion(correct ? nextEmotion : "thinking", "happy");
       setBubbleText(feedback);
       updatePhase("feedback");
       setStatusText("드리미가 대답하고 있어요.");
@@ -976,6 +1066,7 @@ function RealtimeInteractionPage() {
     recognitionRef.current?.stop();
     recognitionRef.current = null;
     transcriptRef.current = "";
+    speechRetryRef.current = 0;
     setTypedAnswer("");
 
     try {
@@ -997,8 +1088,44 @@ function RealtimeInteractionPage() {
         onAnalyser: setAnalyser,
         onConnectionChange: (connected) => {
           if (!connected && modeRef.current === "realtime") {
-            setStatusText("음성 연결이 끊어졌어요. 다시 연결해 주세요.");
+            setStatusText("음성 연결이 잠시 끊어졌어요.");
           }
+        },
+        onReconnecting: (attempt, maxAttempts) => {
+          clearTimers();
+          setIsSpeaking(false);
+          showEmotion("thinking");
+          setStatusText(`음성 서비스를 다시 연결하고 있어요. (${attempt}/${maxAttempts})`);
+        },
+        onReconnected: () => {
+          questionGenerationInFlightRef.current = false;
+          setStatusText("다시 연결됐어요. 이어서 이야기할게요.");
+          const currentPhase = phaseRef.current;
+          if (currentPhase === "listening" || currentPhase === "asking") {
+            updatePhase("asking");
+            showEmotion("happy");
+            setBubbleText(activeQuestionRef.current);
+            setIsSpeaking(true);
+            expectAudioFinish("speak-replay");
+            clientRef.current?.requestSpeak(activeQuestionRef.current, "speak-replay");
+          } else if (currentPhase === "thinking" && transcriptRef.current) {
+            const pendingAnswer = transcriptRef.current;
+            updatePhase("listening");
+            submitAnswer(pendingAnswer);
+          } else if (currentPhase === "feedback") {
+            updatePhase("complete");
+            showEmotion("happy");
+            setStatusText("대화를 마쳤어요. 동화로 돌아가도 좋아요.");
+          } else {
+            askRealtimeQuestion();
+          }
+        },
+        onReconnectFailed: () => {
+          clientRef.current?.close();
+          clientRef.current = null;
+          questionGenerationInFlightRef.current = false;
+          setStatusText("브라우저 음성으로 이어서 진행할게요.");
+          void startBrowserInteraction();
         },
         onEvent: handleRealtimeEvent,
         onResponse: handleRealtimeResponse,
@@ -1035,7 +1162,7 @@ function RealtimeInteractionPage() {
     recognitionRef.current?.stop();
     recognitionRef.current = null;
     setBubbleText(activeQuestionRef.current);
-    setEmotion("sad");
+    showEmotion("happy");
     updatePhase("asking");
     setStatusText("질문을 다시 들려줄게요.");
 

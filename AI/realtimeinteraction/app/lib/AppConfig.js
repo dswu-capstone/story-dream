@@ -59,9 +59,10 @@ class AppConfig {
       characterName: env.CHARACTER_NAME || "아기 오리",
       voice: env.REALTIME_VOICE || "marin",
       model: env.REALTIME_MODEL || "gpt-realtime-2",
-      threshold: 0.5,
-      prefixPaddingMs: 300,
-      silenceDurationMs: 700,
+      // 주변 소리를 발화로 오인하지 않되, 아이의 첫 음절은 잘리지 않도록 조정한다.
+      threshold: 0.58,
+      prefixPaddingMs: 400,
+      silenceDurationMs: 900,
       answerTimeoutMs: Number(env.ANSWER_TIMEOUT_MS || 10000),
       maxReminders: Number(env.MAX_REMINDERS || 6),
       quizCooldownMs: Number(env.QUIZ_COOLDOWN_MS || 20000)

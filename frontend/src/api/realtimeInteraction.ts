@@ -49,6 +49,9 @@ type RealtimeClientHandlers = {
   onAnalyser: (analyser: AnalyserNode | null) => void;
   onConnectionChange: (connected: boolean) => void;
   onEvent: (event: RealtimeServerEvent) => void;
+  onReconnecting?: (attempt: number, maxAttempts: number) => void;
+  onReconnected?: () => void;
+  onReconnectFailed?: () => void;
   onResponse: (tag: string | null, text: string) => void;
 };
 
@@ -155,15 +158,23 @@ function extractResponseText(response: unknown) {
 }
 
 export class RealtimeInteractionClient {
+  private static readonly reconnectDelays = [1_000, 2_000, 4_000];
+
   private context: RealtimeConnectionContext | undefined;
   private readonly handlers: RealtimeClientHandlers;
+  private audioElement: HTMLAudioElement | null = null;
   private peerConnection: RTCPeerConnection | null = null;
   private dataChannel: RTCDataChannel | null = null;
   private localStream: MediaStream | null = null;
   private audioContext: AudioContext | null = null;
   private pendingResponse: PendingRealtimeResponse | null = null;
+  private reconnectTimer: number | null = null;
+  private onlineResumeHandler: (() => void) | null = null;
+  private reconnectAttempt = 0;
+  private connectionGeneration = 0;
   private responseSequence = 0;
   private connected = false;
+  private manuallyClosed = false;
 
   constructor(handlers: RealtimeClientHandlers) {
     this.handlers = handlers;
@@ -190,15 +201,29 @@ export class RealtimeInteractionClient {
     context?: RealtimeConnectionContext,
   ) {
     this.context = context;
+    this.audioElement = audioElement;
+    this.manuallyClosed = false;
     if (this.connected) {
       return;
     }
+    await this.openConnection();
+    this.reconnectAttempt = 0;
+  }
+
+  private async openConnection() {
     if (!navigator.mediaDevices?.getUserMedia) {
       throw new Error("이 브라우저에서는 마이크를 사용할 수 없습니다.");
     }
+    if (!this.audioElement) {
+      throw new Error("음성 출력 장치가 준비되지 않았습니다.");
+    }
+
+    this.cleanupConnection(false);
+    const generation = ++this.connectionGeneration;
 
     this.localStream = await navigator.mediaDevices.getUserMedia({
       audio: {
+        channelCount: 1,
         echoCancellation: true,
         noiseSuppression: true,
         autoGainControl: true,
@@ -208,16 +233,16 @@ export class RealtimeInteractionClient {
     const peerConnection = new RTCPeerConnection();
     const remoteStream = new MediaStream();
     this.peerConnection = peerConnection;
-    audioElement.srcObject = remoteStream;
-    audioElement.autoplay = true;
-    audioElement.setAttribute("playsinline", "");
+    this.audioElement.srcObject = remoteStream;
+    this.audioElement.autoplay = true;
+    this.audioElement.setAttribute("playsinline", "");
 
     peerConnection.ontrack = (event) => {
       if (!remoteStream.getTracks().some((track) => track.id === event.track.id)) {
         remoteStream.addTrack(event.track);
       }
       this.attachAnalyser(remoteStream);
-      void audioElement.play().catch(() => undefined);
+      void this.audioElement?.play().catch(() => undefined);
     };
 
     for (const track of this.localStream.getTracks()) {
@@ -227,6 +252,7 @@ export class RealtimeInteractionClient {
     const dataChannel = peerConnection.createDataChannel("oai-events");
     this.dataChannel = dataChannel;
     dataChannel.onmessage = (event) => {
+      if (generation !== this.connectionGeneration) return;
       try {
         const message = JSON.parse(String(event.data)) as RealtimeServerEvent;
         this.handlers.onEvent(message);
@@ -273,9 +299,16 @@ export class RealtimeInteractionClient {
     });
 
     peerConnection.onconnectionstatechange = () => {
+      if (generation !== this.connectionGeneration || this.manuallyClosed) return;
       if (["failed", "disconnected", "closed"].includes(peerConnection.connectionState)) {
         this.setConnected(false);
+        this.scheduleReconnect();
       }
+    };
+    dataChannel.onclose = () => {
+      if (generation !== this.connectionGeneration || this.manuallyClosed) return;
+      this.setConnected(false);
+      this.scheduleReconnect();
     };
 
     const offer = await peerConnection.createOffer();
@@ -288,7 +321,7 @@ export class RealtimeInteractionClient {
 
     await peerConnection.setRemoteDescription({ type: "answer", sdp: answer.sdp });
     await channelOpened;
-    if (context) {
+    if (this.context) {
       this.send({
         type: "session.update",
         session: {
@@ -303,7 +336,7 @@ export class RealtimeInteractionClient {
             },
           },
           instructions: [
-            `너는 동화 「${context.storyTitle}」를 함께 읽는 다정한 캐릭터 드리미다.`,
+            `너는 동화 「${this.context.storyTitle}」를 함께 읽는 다정한 캐릭터 드리미다.`,
             ...this.identityInstructions(),
             "항상 한국어로, 유치원생이 이해할 수 있는 짧고 쉬운 문장으로 말한다.",
             "인사와 격려는 문장 끝에 ~ 또는 !를 자연스럽게 사용한다. 기호를 연속으로 반복하지 않고 질문은 ?로 끝낸다.",
@@ -351,22 +384,83 @@ export class RealtimeInteractionClient {
   }
 
   close() {
+    this.manuallyClosed = true;
+    if (this.reconnectTimer !== null) window.clearTimeout(this.reconnectTimer);
+    if (this.onlineResumeHandler) {
+      window.removeEventListener("online", this.onlineResumeHandler);
+    }
+    this.reconnectTimer = null;
+    this.onlineResumeHandler = null;
+    this.reconnectAttempt = 0;
+    this.cleanupConnection(true);
     this.context = undefined;
-    this.dataChannel?.close();
-    if (this.peerConnection) {
-      this.peerConnection.getSenders().forEach((sender) => sender.track?.stop());
-      this.peerConnection.close();
+    this.audioElement = null;
+  }
+
+  private cleanupConnection(notify: boolean) {
+    this.connectionGeneration += 1;
+    const dataChannel = this.dataChannel;
+    const peerConnection = this.peerConnection;
+    this.dataChannel = null;
+    this.peerConnection = null;
+
+    dataChannel?.close();
+    if (peerConnection) {
+      peerConnection.getSenders().forEach((sender) => sender.track?.stop());
+      peerConnection.close();
     }
     this.localStream?.getTracks().forEach((track) => track.stop());
     void this.audioContext?.close().catch(() => undefined);
 
-    this.dataChannel = null;
-    this.peerConnection = null;
     this.localStream = null;
     this.audioContext = null;
     this.pendingResponse = null;
     this.handlers.onAnalyser(null);
-    this.setConnected(false);
+    if (notify) this.setConnected(false);
+  }
+
+  private scheduleReconnect() {
+    if (this.manuallyClosed || this.reconnectTimer !== null) return;
+    if (this.reconnectAttempt >= RealtimeInteractionClient.reconnectDelays.length) {
+      this.handlers.onReconnectFailed?.();
+      return;
+    }
+
+    const attempt = this.reconnectAttempt + 1;
+    const delay = RealtimeInteractionClient.reconnectDelays[this.reconnectAttempt];
+    this.reconnectAttempt = attempt;
+    this.handlers.onReconnecting?.(
+      attempt,
+      RealtimeInteractionClient.reconnectDelays.length,
+    );
+    this.reconnectTimer = window.setTimeout(async () => {
+      this.reconnectTimer = null;
+      if (this.manuallyClosed) return;
+      if (!navigator.onLine) {
+        this.reconnectAttempt -= 1;
+        this.scheduleReconnectWhenOnline();
+        return;
+      }
+      try {
+        await this.openConnection();
+        this.reconnectAttempt = 0;
+        this.handlers.onReconnected?.();
+      } catch (error) {
+        console.warn("Realtime interaction reconnect failed:", error);
+        this.scheduleReconnect();
+      }
+    }, delay);
+  }
+
+  private scheduleReconnectWhenOnline() {
+    if (this.onlineResumeHandler) return;
+    const resume = () => {
+      window.removeEventListener("online", resume);
+      this.onlineResumeHandler = null;
+      if (!this.manuallyClosed) this.scheduleReconnect();
+    };
+    this.onlineResumeHandler = resume;
+    window.addEventListener("online", resume, { once: true });
   }
 
   private identityInstructions(): string[] {
