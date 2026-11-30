@@ -489,6 +489,7 @@ function RealtimeInteractionPage() {
         ? buildSessionStoryContext(storedReadingSession)
         : null,
   );
+  const storySnapshotRef = useRef(storySnapshot);
 
   const audioRef = useRef<HTMLAudioElement>(null);
   const clientRef = useRef<RealtimeInteractionClient | null>(null);
@@ -515,6 +516,7 @@ function RealtimeInteractionPage() {
         ? buildSessionStoryContext(storedReadingSession).sentences.join("\n")
         : "아직 읽고 있는 동화 내용을 불러오지 못했습니다."),
   );
+  const questionHistoryRef = useRef<string[]>([]);
   const answerTimerRef = useRef<number | null>(null);
   const audioTimerRef = useRef<number | null>(null);
   const emotionTimerRef = useRef<number | null>(null);
@@ -586,6 +588,7 @@ function RealtimeInteractionPage() {
       : null;
     if (storyResult.status === "fulfilled" && storyResult.value && storedReadingSession) {
       nextSnapshot = buildStoryContext(storyResult.value, storedReadingSession);
+      storySnapshotRef.current = nextSnapshot;
       setStorySnapshot(nextSnapshot);
       if (!contextParam && nextSnapshot.sentences.length > 0) {
         storyContextRef.current = nextSnapshot.sentences.join("\n");
@@ -633,6 +636,7 @@ function RealtimeInteractionPage() {
           sentences,
         };
         nextSnapshot = fallbackSnapshot;
+        storySnapshotRef.current = fallbackSnapshot;
         setStorySnapshot(fallbackSnapshot);
       }
     }
@@ -762,6 +766,7 @@ function RealtimeInteractionPage() {
           "동의어, 조사 생략, 짧은 답변도 핵심 사실이 맞으면 정답이다. 본문과 모순되거나 질문에 답하지 않는 말, 모르겠다는 답은 정답으로 추측하지 않는다.",
           "feedback은 짧은 두 문장 이내다. 정답이면 아이 답의 핵심 단어를 자연스럽게 한 번 받아 주고, 오답이면 탓하지 않고 본문에 나온 사실을 알려 준다. 마지막에는 함께 이야기를 이어 읽자고 권한다.",
           "매번 같은 칭찬 문구를 반복하지 말고, 질문과 아이 답에 맞춰 짧고 자연스럽게 반응한다.",
+          "feedback은 아이에게 친근한 반말로만 쓰고 존댓말 어미를 섞지 않는다.",
           "feedback의 격려 문장은 ~ 또는 !로 부드럽게 마무리한다. 예: 함께 다음 이야기도 읽어 보자~ 기호는 문장마다 하나만 사용한다.",
           "답변이 불명확하면 틀렸다고 단정하는 말 대신 본문의 사실을 안내한다. 능력이나 성격을 평가하지 않으며 추가 질문을 하지 않는다. feedback에는 이름을 부르는 호칭을 넣지 않는다.",
           "[예외] 아직 읽지 않은 뒤의 사건은 언급하거나 추측하지 말고, 제공되지 않은 인물·사건을 만들지 마라.",
@@ -878,16 +883,23 @@ function RealtimeInteractionPage() {
     }
   };
 
-  const buildQuestionPrompt = () =>
-    [
+  const buildQuestionPrompt = () => {
+    const latestSnapshot = storySnapshotRef.current;
+    const previousQuestions = questionHistoryRef.current;
+    return [
       "JSON으로만 답하라.",
       "[상황] 이 대화는 아이가 동화를 읽는 도중에 잠깐 진행된다.",
-      `동화 제목: ${storySnapshot?.storyTitle || storedReadingSession?.storyTitle || "동화"}`,
-      `현재 위치: ${storySnapshot?.partType || "현재 부분"} ${storySnapshot?.currentPageNumber || 1}페이지`,
+      `동화 제목: ${latestSnapshot?.storyTitle || storedReadingSession?.storyTitle || "동화"}`,
+      `현재 위치: ${latestSnapshot?.partType || "현재 부분"} ${latestSnapshot?.currentPageNumber || 1}페이지`,
       "[아이에게 공개된 동화 내용 — 처음부터 현재 페이지까지, 시간 순서]",
       storyContextRef.current,
       "",
-      `[행동] ${configRef.current.childName}에게 위 내용만으로 바로 답할 수 있는 아주 쉬운 사실 확인 질문을 한 문장으로 만들어라. 가능하면 가장 최근에 읽은 사건을 물어라.`,
+      previousQuestions.length > 0
+        ? `[이미 했던 질문 — 반복 금지]\n${previousQuestions.map((question) => `- ${question}`).join("\n")}`
+        : "[이미 했던 질문] 없음. 첫 질문도 아래 동화 내용에 맞춰 새로 만든다.",
+      `[행동] ${configRef.current.childName}에게 위 내용만으로 바로 답할 수 있는 아주 쉬운 사실 확인 질문을 한 문장으로 새로 만들어라. 지금까지 읽은 범위만 참고하고, 가능하면 가장 최근 페이지의 사건을 물어라.`,
+      "'무슨 일이 있었어?', '이야기해 줄래?' 같은 일반적인 고정 질문은 만들지 않는다. 질문 안에 제공된 본문의 구체적인 인물, 행동, 장소 또는 사물 중 하나를 반드시 넣는다.",
+      "question은 아이에게 친근한 반말로만 쓰고 존댓말 어미를 섞지 않는다.",
       "question에는 질문을 정확히 하나만 넣고 물음표도 하나만 사용하라. 두 가지를 묻거나 연속 질문을 만들지 마라.",
       "인물, 장소, 행동 중 한 가지만 묻는다. 정답이 본문에 명확히 있고 짧은 말로 답할 수 있어야 한다. 부정형이나 이중 부정, 본문에 없는 이유를 묻지 않는다.",
       "질문 앞뒤에 설명, 인사, 추가 질문을 붙이지 마라.",
@@ -895,18 +907,26 @@ function RealtimeInteractionPage() {
       "[예외] 아직 읽지 않은 뒤의 전개, 결말, 제공되지 않은 인물이나 사건은 절대 질문하지 마라. 아이의 취향이나 감상처럼 정답을 판정할 수 없는 질문도 피하라.",
       '출력 키는 question, emotion만 사용한다. 형식 예: {"question": "... ?", "emotion": "기쁨"}',
     ].join("\n");
+  };
 
   const resolveGeneratedQuestion = (data: Record<string, unknown> | null) => {
     const fallbackQuestion = makeDefaultQuestion(
       configRef.current.childName,
-      storySnapshot?.storyTitle || storedReadingSession?.storyTitle,
+      storySnapshotRef.current?.storyTitle || storedReadingSession?.storyTitle,
     );
     const questionBody = normalizeSingleQuestion(data?.question, "");
     // Reject an unexpected opening vocative instead of speaking a character's name to the child.
     const hasVocative = /^[^\s,!?]{1,30}[아야](?:\s|[,!])/.test(questionBody);
-    return questionBody && !hasVocative
+    const resolvedQuestion = questionBody && !hasVocative
       ? `${callChild(configRef.current.childName)}, ${questionBody}`
       : fallbackQuestion;
+    if (!questionHistoryRef.current.includes(resolvedQuestion)) {
+      questionHistoryRef.current = [
+        ...questionHistoryRef.current.slice(-2),
+        resolvedQuestion,
+      ];
+    }
+    return resolvedQuestion;
   };
 
   const startBrowserInteraction = async () => {
@@ -922,7 +942,7 @@ function RealtimeInteractionPage() {
     try {
       const instructions = buildJsonInstructions(buildQuestionPrompt(), {
         childName: configRef.current.childName,
-        storyTitle: storySnapshot?.storyTitle || storedReadingSession?.storyTitle || "동화",
+        storyTitle: storySnapshotRef.current?.storyTitle || storedReadingSession?.storyTitle || "동화",
       });
       const result = await generateBrowserQuestion(instructions, controller.signal);
       const data = parseJsonObject(result.text);
